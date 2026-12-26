@@ -20,7 +20,7 @@ on:
         required: false
         default: "34"
       device_profile:
-        description: "AVD device profile (pixel_6 fallback default)"
+        description: "AVD device profile (optional; leave empty for auto)"
         required: false
         default: "pixel_6"
 
@@ -32,9 +32,11 @@ jobs:
     env:
       ANDROID_HOME: ${{ github.workspace }}/android-sdk
       ANDROID_SDK_ROOT: ${{ github.workspace }}/android-sdk
+      ANDROID_AVD_HOME: ${{ github.workspace }}/.android/avd
+      ANDROID_USER_HOME: ${{ github.workspace }}/.android
 
     steps:
-      - name: Enable KVM (fail fast if unavailable)
+      - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | \
             sudo tee /etc/udev/rules.d/99-kvm4all.rules > /dev/null
@@ -55,12 +57,8 @@ jobs:
             xvfb x11vnc fluxbox novnc websockify wget curl unzip \
             libpulse0 libnss3 libxcomposite1 libxcursor1 libxi6 libxtst6 \
             libgl1-mesa-dri libpango-1.0-0 libcairo2 libxrandr2 libxkbfile1
-
-          # libasound2 name changed in Ubuntu 24.04
           sudo apt-get install -y -qq libasound2t64 2>/dev/null || \
             sudo apt-get install -y -qq libasound2
-
-          # cloudflared
           curl -fsSL -o /tmp/cloudflared.deb \
             https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
           sudo dpkg -i /tmp/cloudflared.deb
@@ -96,19 +94,42 @@ jobs:
           adb version
           emulator -accel-check || true
 
-      - name: Create AVD
+      - name: Create AVD (robust)
         run: |
-          if ! echo "no" | avdmanager create avd --force -n test \
+          mkdir -p "$ANDROID_AVD_HOME" "$ANDROID_USER_HOME"
+          cd "$ANDROID_HOME/cmdline-tools/latest/bin"
+
+          # المحاولة الأولى: مع device profile لو محدد
+          if [ -n "${{ inputs.device_profile }}" ]; then
+            echo "Trying with device profile: ${{ inputs.device_profile }}"
+            echo "no" | ./avdmanager create avd --force -n test \
               -k "system-images;android-${{ inputs.api_level }};google_apis;x86_64" \
-              -d "${{ inputs.device_profile }}"; then
-            echo "Profile ${{ inputs.device_profile }} unavailable — using default"
-            echo "no" | avdmanager create avd --force -n test \
-              -k "system-images;android-${{ inputs.api_level }};google_apis;x86_64"
+              --tag "default" \
+              --abi "x86_64" \
+              --device "${{ inputs.device_profile }}" \
+              --verbose 2>&1 || true
           fi
-          echo "AVDs:"
-          emulator -list-avds
-          emulator -list-avds | grep -q '^test$' || \
-            { echo "::error::AVD 'test' not created"; exit 1; }
+
+          # التحقق؛ لو مش موجود، أنشئ بدون device profile
+          if ! emulator -list-avds | grep -q '^test$'; then
+            echo "Device profile attempt failed or no profile specified. Creating without device profile."
+            echo "no" | ./avdmanager create avd --force -n test \
+              -k "system-images;android-${{ inputs.api_level }};google_apis;x86_64" \
+              --tag "default" \
+              --abi "x86_64" \
+              --verbose 2>&1
+          fi
+
+          echo "=== AVD list ==="
+          emulator -list-avds || true
+          echo "=== AVD home contents ==="
+          ls -la "$ANDROID_AVD_HOME" || true
+
+          if ! emulator -list-avds | grep -q '^test$'; then
+            echo "::error::AVD 'test' was not created"
+            exit 1
+          fi
+          echo "AVD 'test' created successfully."
 
       - name: Start Xvfb
         run: |
