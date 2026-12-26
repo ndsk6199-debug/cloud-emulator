@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       duration_minutes:
-        description: "How many minutes to keep the emulator alive (max 350)"
+        description: "Minutes to keep emulator alive (max 300)"
         required: false
         default: "60"
       vnc_password:
-        description: "VNC password (max 8 chars) - optional, overrides secret"
+        description: "VNC password (max 8 chars; empty = use secret or default)"
         required: false
         default: ""
       apk_urls:
@@ -16,11 +16,11 @@ on:
         required: false
         default: ""
       api_level:
-        description: "Android API level (default 34 = Android 14)"
+        description: "Android API level (34 = Android 14)"
         required: false
         default: "34"
       device_profile:
-        description: "AVD device profile"
+        description: "AVD device profile (pixel_6 fallback default)"
         required: false
         default: "pixel_6"
 
@@ -28,76 +28,185 @@ jobs:
   emulator:
     runs-on: ubuntu-latest
     timeout-minutes: 360
+
+    env:
+      ANDROID_HOME: ${{ github.workspace }}/android-sdk
+      ANDROID_SDK_ROOT: ${{ github.workspace }}/android-sdk
+
     steps:
-      - name: Enable KVM
+      - name: Enable KVM (fail fast if unavailable)
         run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | \
+            sudo tee /etc/udev/rules.d/99-kvm4all.rules > /dev/null
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-          ls -la /dev/kvm
+          sudo chmod 666 /dev/kvm || true
+          ls -la /dev/kvm || { echo "::error::/dev/kvm missing"; exit 1; }
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            echo "::error::KVM not accessible for user $(whoami)"
+            exit 1
+          fi
+          echo "KVM ready: $(uname -r)"
 
-      - name: Install system dependencies
+      - name: Install system packages
         run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb x11vnc fluxbox novnc websockify supervisor wget curl unzip openjdk-17-jdk
-          curl -L -o /tmp/cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            xvfb x11vnc fluxbox novnc websockify wget curl unzip \
+            libpulse0 libnss3 libxcomposite1 libxcursor1 libxi6 libxtst6 \
+            libgl1-mesa-dri libpango-1.0-0 libcairo2 libxrandr2 libxkbfile1
+
+          # libasound2 name changed in Ubuntu 24.04
+          sudo apt-get install -y -qq libasound2t64 2>/dev/null || \
+            sudo apt-get install -y -qq libasound2
+
+          # cloudflared
+          curl -fsSL -o /tmp/cloudflared.deb \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
           sudo dpkg -i /tmp/cloudflared.deb
           cloudflared --version
 
       - name: Install Android SDK
         run: |
-          mkdir -p $HOME/android-sdk/cmdline-tools
-          cd $HOME/android-sdk/cmdline-tools
-          curl -sL -o cmdtools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
-          unzip -q cmdtools.zip
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          cd "$ANDROID_HOME/cmdline-tools"
+          curl -fsSL -o cmdline-tools.zip \
+            https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          unzip -q cmdline-tools.zip
           mv cmdline-tools latest
-          rm cmdtools.zip
-          export ANDROID_HOME=$HOME/android-sdk
-          export PATH=$ANDROID_HOME/cmdline-tools/latest/bin:$PATH
-          yes | sdkmanager --licenses > /dev/null
-          sdkmanager "platform-tools" "emulator" "system-images;android-${{ inputs.api_level }};google_apis;x86_64" > /dev/null
-          echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
-          echo "PATH=$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH" >> $GITHUB_ENV
+          rm cmdline-tools.zip
+
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+
+          sdkmanager --install \
+            "platform-tools" \
+            "emulator" \
+            "platforms;android-${{ inputs.api_level }}" \
+            "system-images;android-${{ inputs.api_level }};google_apis;x86_64" \
+            2>&1 | tail -10
+
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> $GITHUB_PATH
+          echo "$ANDROID_HOME/platform-tools" >> $GITHUB_PATH
+          echo "$ANDROID_HOME/emulator" >> $GITHUB_PATH
+
+      - name: Verify emulator + adb binaries
+        run: |
+          emulator -version
+          adb version
+          emulator -accel-check || true
 
       - name: Create AVD
         run: |
-          echo "no" | avdmanager create avd --force -n test -k "system-images;android-${{ inputs.api_level }};google_apis;x86_64" -d "${{ inputs.device_profile }}" || true
-          ls -la $HOME/.android/avd/ || true
+          if ! echo "no" | avdmanager create avd --force -n test \
+              -k "system-images;android-${{ inputs.api_level }};google_apis;x86_64" \
+              -d "${{ inputs.device_profile }}"; then
+            echo "Profile ${{ inputs.device_profile }} unavailable — using default"
+            echo "no" | avdmanager create avd --force -n test \
+              -k "system-images;android-${{ inputs.api_level }};google_apis;x86_64"
+          fi
+          echo "AVDs:"
+          emulator -list-avds
+          emulator -list-avds | grep -q '^test$' || \
+            { echo "::error::AVD 'test' not created"; exit 1; }
 
-      - name: Start Xvfb and Fluxbox
+      - name: Start Xvfb
         run: |
-          Xvfb :1 -screen 0 1280x720x24 -ac +extension GLX +render -noreset > /tmp/xvfb.log 2>&1 &
+          Xvfb :1 -screen 0 1280x720x24 -ac +extension GLX +extension RANDR +render -noreset \
+            > /tmp/xvfb.log 2>&1 &
           sleep 2
           DISPLAY=:1 fluxbox > /tmp/fluxbox.log 2>&1 &
           echo "DISPLAY=:1" >> $GITHUB_ENV
+          DISPLAY=:1 xdpyinfo > /dev/null 2>&1 && echo "Xvfb OK"
 
       - name: Start emulator
         run: |
           export DISPLAY=:1
-          nohup $ANDROID_HOME/emulator/emulator -avd test \
-            -no-audio -no-boot-anim \
-            -gpu swiftshader_indirect \
-            -no-snapshot -no-snapshot-save \
-            -netdelay none -netspeed full \
-            > /tmp/emulator.log 2>&1 &
-          echo $! > /tmp/emulator.pid
-          sleep 3
+          adb kill-server || true
+          adb start-server
 
-      - name: Wait for boot
+          nohup emulator -avd test \
+            -no-audio \
+            -no-boot-anim \
+            -no-snapshot \
+            -no-metrics \
+            -gpu swiftshader_indirect \
+            -accel on \
+            -memory 2048 \
+            -cores 2 \
+            -netdelay none \
+            -netspeed full \
+            > /tmp/emulator.log 2>&1 &
+
+          EMULATOR_PID=$!
+          echo "EMULATOR_PID=$EMULATOR_PID" >> $GITHUB_ENV
+
+          sleep 6
+          if ! kill -0 "$EMULATOR_PID" 2>/dev/null; then
+            echo "::error::Emulator exited within 6s"
+            echo "=== /tmp/emulator.log ==="
+            cat /tmp/emulator.log
+            exit 1
+          fi
+          echo "Emulator alive, PID=$EMULATOR_PID"
+          echo "=== first 30 lines of log ==="
+          head -n 30 /tmp/emulator.log
+
+      - name: Wait for Android boot
         run: |
-          adb wait-for-device
-          for i in $(seq 1 120); do
-            boot=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')
-            if [ "$boot" = "1" ]; then
-              echo "Boot completed after $((i*2))s"
+          # Phase 1: device registration (max 2 min)
+          REGISTERED=0
+          for i in $(seq 1 40); do
+            if ! kill -0 "$EMULATOR_PID" 2>/dev/null; then
+              echo "::error::Emulator died during device-wait"
+              cat /tmp/emulator.log
+              exit 1
+            fi
+            if timeout 2 adb get-state 2>/dev/null | grep -q device; then
+              echo "Device registered after $((i * 3))s"
+              REGISTERED=1
               break
             fi
-            sleep 2
+            sleep 3
           done
+          if [ "$REGISTERED" != "1" ]; then
+            echo "::error::Device never registered in adb"
+            adb devices
+            cat /tmp/emulator.log
+            exit 1
+          fi
+
+          # Phase 2: boot_completed (max 6 min)
+          BOOTED=0
+          for i in $(seq 1 120); do
+            if ! kill -0 "$EMULATOR_PID" 2>/dev/null; then
+              echo "::error::Emulator died during boot-wait"
+              cat /tmp/emulator.log
+              exit 1
+            fi
+            boot=$(timeout 5 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r\n' || true)
+            if [ "$boot" = "1" ]; then
+              echo "Boot complete after $((i * 3))s"
+              BOOTED=1
+              break
+            fi
+            sleep 3
+          done
+          if [ "$BOOTED" != "1" ]; then
+            echo "::error::Boot never completed in 6 minutes"
+            echo "=== adb devices ==="
+            adb devices
+            echo "=== last 60 lines of emulator.log ==="
+            tail -n 60 /tmp/emulator.log
+            exit 1
+          fi
+
+          # Prepare UI
+          adb shell wm dismiss-keyguard || true
           adb shell settings put global window_animation_scale 0 || true
           adb shell settings put global transition_animation_scale 0 || true
           adb shell settings put global animator_duration_scale 0 || true
-          adb shell input keyevent 82 || true
+          adb shell input keyevent 3 || true
 
       - name: Install APKs
         if: ${{ inputs.apk_urls != '' }}
@@ -105,59 +214,111 @@ jobs:
           cd /tmp
           i=0
           for url in ${{ inputs.apk_urls }}; do
-            i=$((i+1))
-            echo "Downloading APK $i: $url"
-            wget -q -O "app_$i.apk" "$url" || { echo "download failed"; continue; }
-            adb install -r "app_$i.apk" || true
-          done
-
-      - name: Start VNC + noVNC
-        env:
-          VNC_PASS: ${{ inputs.vnc_password != '' && inputs.vnc_password || secrets.VNC_PASSWORD }}
-        run: |
-          PASS="$VNC_PASS"
-          if [ -z "$PASS" ]; then PASS="pass1234"; fi
-          if [ ${#PASS} -gt 8 ]; then PASS=${PASS:0:8}; fi
-          echo "VNC password: $PASS"
-          x11vnc -display :1 -forever -shared -passwd "$PASS" -rfbport 5900 > /tmp/x11vnc.log 2>&1 &
-          sleep 2
-          websockify --web /usr/share/novnc/ 6080 localhost:5900 > /tmp/websockify.log 2>&1 &
-          sleep 2
-          echo "VNC_PASS=$PASS" >> $GITHUB_ENV
-
-      - name: Start Cloudflare Tunnel
-        run: |
-          nohup cloudflared tunnel --url http://localhost:6080 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
-          echo $! > /tmp/cloudflared.pid
-          for i in $(seq 1 30); do
-            url=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n1 || true)
-            if [ -n "$url" ]; then
-              echo "### 🔗 VNC URL" >> $GITHUB_STEP_SUMMARY
-              echo "" >> $GITHUB_STEP_SUMMARY
-              echo "**$url/vnc.html**" >> $GITHUB_STEP_SUMMARY
-              echo "" >> $GITHUB_STEP_SUMMARY
-              echo "**Password:** see step log 'Start VNC + noVNC'" >> $GITHUB_STEP_SUMMARY
-              echo "VNC_URL=$url/vnc.html" >> $GITHUB_ENV
-              echo "Tunnel ready: $url/vnc.html"
-              break
+            i=$((i + 1))
+            echo "=== APK #$i: $url ==="
+            if wget -q --header="User-Agent: Mozilla/5.0" -O "app_$i.apk" "$url"; then
+              adb install -r "app_$i.apk" || echo "::warning::Install failed for $url"
+            else
+              echo "::warning::Download failed for $url"
             fi
-            sleep 2
           done
+
+      - name: Start VNC (localhost only)
+        env:
+          IN_PASS: ${{ inputs.vnc_password }}
+          SEC_PASS: ${{ secrets.VNC_PASSWORD }}
+        run: |
+          PASS="${IN_PASS:-${SEC_PASS:-pass1234}}"
+          if [ ${#PASS} -gt 8 ]; then PASS="${PASS:0:8}"; fi
+          echo "::add-mask::$PASS"
+
+          x11vnc -storepasswd "$PASS" /tmp/vnc.pass
+          x11vnc -display :1 \
+            -forever -shared \
+            -rfbauth /tmp/vnc.pass \
+            -rfbport 5900 \
+            -localhost \
+            -noxdamage \
+            > /tmp/x11vnc.log 2>&1 &
+          sleep 2
+
+          websockify --web /usr/share/novnc/ 127.0.0.1:6080 127.0.0.1:5900 \
+            > /tmp/websockify.log 2>&1 &
+          sleep 2
+
+          ss -tlnp | grep -E '5900|6080' || true
+
+      - name: Start Cloudflare tunnel
+        run: |
+          URL=""
+          for attempt in 1 2 3; do
+            echo "=== Cloudflared attempt $attempt ==="
+            pkill -f cloudflared || true
+            sleep 1
+            nohup cloudflared tunnel --url http://127.0.0.1:6080 --no-autoupdate \
+              > /tmp/cloudflared.log 2>&1 &
+            echo $! > /tmp/cloudflared.pid
+
+            for i in $(seq 1 30); do
+              URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n1 || true)
+              [ -n "$URL" ] && break
+              sleep 2
+            done
+            [ -n "$URL" ] && break
+          done
+
+          if [ -z "$URL" ]; then
+            echo "::error::Cloudflared never produced a URL"
+            cat /tmp/cloudflared.log
+            exit 1
+          fi
+
+          VNC_URL="${URL}/vnc.html"
+          echo "VNC_URL=$VNC_URL" >> $GITHUB_ENV
+
+          {
+            echo "## 🔗 Android Emulator Live"
+            echo ""
+            echo "**URL:** $VNC_URL"
+            echo ""
+            echo "**Password:** look in the *Start VNC* step log (masked)."
+            echo "If you didn't provide one and no secret exists, default is \`pass1234\`."
+            echo ""
+            echo "**API level:** ${{ inputs.api_level }}"
+            echo "**Device profile:** ${{ inputs.device_profile }}"
+            echo "**Duration:** ${{ inputs.duration_minutes }} minutes"
+            echo ""
+            echo "> Open the URL in a browser, enter password, control Android."
+          } >> $GITHUB_STEP_SUMMARY
+
+          echo "VNC URL: $VNC_URL"
 
       - name: Keep alive
         run: |
           DUR=${{ inputs.duration_minutes }}
           if [ -z "$DUR" ]; then DUR=60; fi
-          if [ $DUR -gt 350 ]; then DUR=350; fi
+          if [ "$DUR" -gt 300 ]; then DUR=300; fi
           echo "Keeping alive for $DUR minutes"
-          echo "VNC URL: $VNC_URL"
-          echo "Password: see step log"
-          sleep $((DUR * 60))
+
+          for ((m = 1; m <= DUR; m++)); do
+            sleep 60
+            if ! kill -0 "$EMULATOR_PID" 2>/dev/null; then
+              echo "::error::Emulator died at minute $m"
+              tail -n 40 /tmp/emulator.log
+              exit 1
+            fi
+            if [ $((m % 5)) -eq 0 ]; then
+              echo "Alive: $m/$DUR min | $VNC_URL"
+            fi
+          done
 
       - name: Cleanup
         if: always()
         run: |
           adb emu kill || true
-          pkill cloudflared || true
-          pkill x11vnc || true
-          pkill websockify || true
+          pkill -f cloudflared || true
+          pkill -f x11vnc || true
+          pkill -f websockify || true
+          pkill -f fluxbox || true
+          pkill -f Xvfb || true
+          echo "Cleanup done"
